@@ -109,12 +109,14 @@ def train_and_evaluate_model(
 
     transform = get_default_transform()
     pin = device.type == "cuda"
+    persist = cfg.num_workers > 0
     train_loader = DataLoader(
         HandwritingDataset(train_records, transform),
         batch_size=cfg.batch_size,
         shuffle=True,
         num_workers=cfg.num_workers,
         pin_memory=pin,
+        persistent_workers=persist,
     )
     val_loader = DataLoader(
         HandwritingDataset(val_records, transform),
@@ -122,6 +124,7 @@ def train_and_evaluate_model(
         shuffle=False,
         num_workers=cfg.num_workers,
         pin_memory=pin,
+        persistent_workers=persist,
     )
     test_loader = DataLoader(
         HandwritingDataset(test_records, transform),
@@ -129,6 +132,7 @@ def train_and_evaluate_model(
         shuffle=False,
         num_workers=cfg.num_workers,
         pin_memory=pin,
+        persistent_workers=persist,
     )
 
     model = build_model(model_key).to(device)
@@ -299,34 +303,52 @@ def run_scaling_experiment(
     model_keys: Sequence[str] = ("cnn_ctc", "cnn_bigru_ctc", "cnn_bilstm_ctc"),
     cfg: TrainConfig = TrainConfig(),
     v1_checkpoint: Optional[str | Path] = None,
+    resume: bool = True,
 ) -> Dict:
-    """Executa a experiência comparativa para várias escalas mantendo o split 60/20/20 fixo."""
+    """Executa a experiência comparativa para várias escalas mantendo o split 60/20/20 fixo.
+
+    Guarda `experiment_results.json` após cada modelo concluído e suporta retoma automática.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    results_file = out / "experiment_results.json"
 
     pool = build_valid_pool(data_root, seed=cfg.seed, verify_files=True)
-    print(f"Pool total válido: {len(pool):,} imagens | Dispositivo: {device}")
-    if device.type == "cuda":
-        print(f"GPU: {torch.cuda.get_device_name(0)}")
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    print(f"Pool total válido: {len(pool):,} imagens | Dispositivo: {device} ({gpu_name})")
 
-    all_results: Dict = {
-        "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
-        "config": asdict(cfg),
-        "pool_size": len(pool),
-        "scales": {},
-    }
+    if resume and results_file.exists():
+        all_results = json.loads(results_file.read_text(encoding="utf-8"))
+        all_results["device"] = gpu_name
+        all_results["config"] = asdict(cfg)
+        all_results["pool_size"] = len(pool)
+        print(f"Resultados existentes carregados de {results_file} (retoma ativa).")
+    else:
+        all_results = {
+            "device": gpu_name,
+            "config": asdict(cfg),
+            "pool_size": len(pool),
+            "scales": {},
+        }
 
     for total_n in scales:
         tag = f"{total_n // 1000}k" if total_n >= 1000 else str(total_n)
         train_rec, val_rec, test_rec = make_fixed_60_20_20_splits(pool, total_samples=total_n)
         print(f"\n================ ESCALA {tag} (60/20/20: {len(train_rec)}/{len(val_rec)}/{len(test_rec)}) ================")
 
-        scale_out: Dict = {
-            "split_sizes": {"train": len(train_rec), "val": len(val_rec), "test": len(test_rec)},
-            "models": {},
-        }
+        scale_out = all_results["scales"].setdefault(
+            tag,
+            {
+                "split_sizes": {"train": len(train_rec), "val": len(val_rec), "test": len(test_rec)},
+                "models": {},
+            },
+        )
+
         for mk in model_keys:
+            if resume and mk in scale_out["models"]:
+                print(f"[SKIP] {mk} na escala {tag} já concluído anteriormente.")
+                continue
             res = train_and_evaluate_model(
                 model_key=mk,
                 train_records=train_rec,
@@ -338,13 +360,12 @@ def run_scaling_experiment(
                 scale_tag=tag,
             )
             scale_out["models"][mk] = res
+            results_file.write_text(json.dumps(all_results, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        if v1_checkpoint is not None:
+        if v1_checkpoint is not None and not (resume and "v1_reference" in scale_out):
             v1_res = evaluate_v1_reference(v1_checkpoint, test_rec, device, batch_size=cfg.batch_size, num_workers=cfg.num_workers)
             if v1_res is not None:
                 scale_out["v1_reference"] = v1_res
-
-        all_results["scales"][tag] = scale_out
-        (out / "experiment_results.json").write_text(json.dumps(all_results, indent=2, ensure_ascii=False), encoding="utf-8")
+                results_file.write_text(json.dumps(all_results, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return all_results
